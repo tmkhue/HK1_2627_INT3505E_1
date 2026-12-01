@@ -4,40 +4,64 @@ from datetime import timedelta
 from email.utils import parseaddr
 from functools import wraps
 import os
+from pathlib import Path
 import re
+from secrets import token_hex
 import sqlite3
-import time
-from threading import Lock
+from uuid import uuid4
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError
-from flask import Flask, g, jsonify, request
+from flask import Flask, g, jsonify, request, url_for
 from flask_jwt_extended import (
     JWTManager,
     create_access_token,
     create_refresh_token,
+    current_user,
     get_jwt,
-    get_jwt_identity,
     jwt_required,
 )
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from flask_talisman import Talisman
+from werkzeug.exceptions import BadRequest
+
+
+def get_secret_key(name):
+    value = os.environ.get(name)
+    if value:
+        return value
+    if __name__ == "__main__":
+        return token_hex(32)
+    raise RuntimeError(f"Set {name} before importing the Flask app.")
+
 
 app = Flask(__name__)
 app.config.update(
-    SECRET_KEY=os.environ["FLASK_SECRET_KEY"],
-    JWT_SECRET_KEY=os.environ["JWT_SECRET_KEY"],
+    SECRET_KEY=get_secret_key("FLASK_SECRET_KEY"),
+    JWT_SECRET_KEY=get_secret_key("JWT_SECRET_KEY"),
     JWT_ALGORITHM="HS256",
     JWT_ACCESS_TOKEN_EXPIRES=timedelta(seconds=900),
     JWT_REFRESH_TOKEN_EXPIRES=timedelta(days=30),
+    MAX_CONTENT_LENGTH=16 * 1024,
 )
 jwt = JWTManager(app)
+Talisman(
+    app,
+    force_https=os.environ.get("FORCE_HTTPS") == "1",
+    frame_options="DENY",
+    content_security_policy={"default-src": "'none'", "frame-ancestors": "'none'"},
+)
+limiter = Limiter(
+    get_remote_address,
+    app=app,
+    default_limits=["60 per minute"],
+    headers_enabled=True,
+    storage_uri=os.environ.get("RATELIMIT_STORAGE_URI", "memory://"),
+)
 
-DB_NAME = os.environ.get("DATABASE_PATH", "app.db")
+DB_NAME = os.environ.get("DATABASE_PATH", Path(__file__).with_name("app.db"))
 password_hasher = PasswordHasher(type=Type.ID)
-
-# Lightweight per-process rate limits. Use a shared store such as Redis when
-# running multiple workers or instances.
-_rate_lock = Lock()
-_rate_buckets = {}
 
 def problem(status, title, detail):
     response = jsonify({
@@ -51,23 +75,14 @@ def problem(status, title, detail):
     response.content_type = "application/problem+json"
     return response
 
-# giới hạn số lượng request
-def rate_limit(limit, window_seconds=60):
-    def decorate(view):
-        @wraps(view)
-        def wrapped(*args, **kwargs):
-            now = time.monotonic()
-            key = (request.endpoint, request.remote_addr or "unknown")
-            with _rate_lock:
-                timestamps = [t for t in _rate_buckets.get(key, []) if now - t < window_seconds]
-                if len(timestamps) >= limit:
-                    _rate_buckets[key] = timestamps
-                    return problem(429, "Too Many Requests", "Rate limit exceeded.")
-                timestamps.append(now)
-                _rate_buckets[key] = timestamps
-            return view(*args, **kwargs)
-        return wrapped
-    return decorate
+@app.errorhandler(429)
+def rate_limit_exceeded(_error):
+    return problem(429, "Too Many Requests", "Rate limit exceeded.")
+
+
+@app.errorhandler(413)
+def body_too_large(_error):
+    return problem(413, "Content Too Large", "Request body must be at most 16 KiB.")
 
 def get_db():
     if "db" not in g:
@@ -118,10 +133,18 @@ def init_db():
         """)
 
         # Demo account: admin@example.com / admin123
+        default_scopes = "auth:refresh,posts:read,posts:write"
         db.execute("INSERT OR IGNORE INTO roles (id, name, scopes) VALUES (?, ?, ?)",
-                   (1, "admin", "auth:refresh,posts:read"))
+                   (1, "admin", default_scopes))
         db.execute("INSERT OR IGNORE INTO roles (id, name, scopes) VALUES (?, ?, ?)",
-                   (2, "user", "auth:refresh,posts:read"))
+                   (2, "user", default_scopes))
+        # Upgrade existing built-in roles that still have the original scopes.
+        db.execute(
+            """UPDATE roles SET scopes = ?
+               WHERE ((id = 1 AND name = 'admin') OR (id = 2 AND name = 'user'))
+                 AND scopes = 'auth:refresh,posts:read'""",
+            (default_scopes,),
+        )
         existing = db.execute("SELECT id FROM users WHERE email = ?", ("admin@example.com",)).fetchone()
         if existing is None:
             pwd_hash = password_hasher.hash("admin123")
@@ -165,6 +188,17 @@ def invalid_token(reason):
 def expired_token(_header, _payload):
     return problem(401, "Unauthorized", "Token has expired.")
 
+@jwt.user_lookup_loader
+def load_active_user(_header, payload):
+    return get_db().execute(
+        "SELECT id FROM users WHERE id = ? AND is_active = 1", (payload["sub"],)
+    ).fetchone()
+
+
+@jwt.user_lookup_error_loader
+def inactive_user(_header, _payload):
+    return problem(401, "Unauthorized", "Token user is not active.")
+
 # tự động chạy mỗi khi client gửi 1 token hợp lệ đến endpoint có bảo vệ
 @jwt.token_in_blocklist_loader
 def is_token_revoked(_header, payload):
@@ -194,26 +228,36 @@ def parse_json_object():
         return None, problem(400, "Bad Request", "Request body must be JSON.")
     try:
         data = request.get_json(silent=False)
-    except Exception:
+    except (BadRequest, RecursionError):
         return None, problem(400, "Bad Request", "Malformed JSON request body.")
     if not isinstance(data, dict):
         return None, problem(400, "Bad Request", "JSON request body must be an object.")
     return data, None
 
+def valid_text(value, max_length):
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= max_length
+        and not re.search(r"[\ud800-\udfff]", value)
+    )
+
+
 def valid_email(value):
-    if not isinstance(value, str) or len(value) > 254:
-        return False
-    return parseaddr(value)[1] == value and bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value))
+    return (
+        valid_text(value, 254)
+        and parseaddr(value)[1] == value
+        and bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value))
+    )
 
 @app.post("/v1/auth/login")
-@rate_limit(10)
+@limiter.limit("10 per minute")
 def login():
     data, error = parse_json_object()
     if error:
         return error
     email, password = data.get("email"), data.get("password")
-    if not valid_email(email) or not isinstance(password, str) or not password:
-        return problem(422, "Validation Error", "A valid email and non-empty password are required.")
+    if not valid_email(email) or not valid_text(password, 1024):
+        return problem(422, "Validation Error", "A valid email and a password of 1–1024 characters are required.")
 
     user = get_db().execute(
         "SELECT id, pwd_hash, is_active FROM users WHERE email = ?", (email.lower(),)
@@ -239,40 +283,100 @@ def login():
                    token_type="Bearer", expires_in=900), 200
 
 @app.post("/v1/auth/refresh")
-@rate_limit(30)
+@limiter.limit("30 per minute")
 @jwt_required(refresh=True)
 @require_scope("auth:refresh")
 def refresh_token():
-    try:
-        user_id = int(get_jwt_identity())
-    except (TypeError, ValueError):
-        return problem(401, "Unauthorized", "Invalid token identity.")
-    user = get_db().execute("SELECT is_active FROM users WHERE id = ?", (user_id,)).fetchone()
-    if user is None or not user["is_active"]:
-        return problem(401, "Unauthorized", "Token user is not active.")
+    user_id = current_user["id"]
     roles, scopes = user_permissions(user_id)
     access = create_access_token(
         identity=str(user_id), additional_claims={"roles": roles, "scopes": scopes}
     )
     return jsonify(access_token=access, token_type="Bearer", expires_in=900), 200
 
+def find_post(db, post_id):
+    return db.execute("""
+        SELECT id, author_id, content, created_at, likes_count
+        FROM posts WHERE id = ?
+    """, (post_id,)).fetchone()
+
+
+def post_response(post):
+    return jsonify({**dict(post), "author_id": str(post["author_id"])})
+
+
+def validate_post_content():
+    data, error = parse_json_object()
+    if error:
+        return None, error
+    if data.keys() != {"content"}:
+        return None, problem(422, "Validation Error", "Only the content field is accepted and it is required.")
+    content = data["content"]
+    if not valid_text(content, 1000) or not content.strip():
+        return None, problem(422, "Validation Error", "Content must be a non-blank string of at most 1000 characters.")
+    return content, None
+
+
+def post_write_denied(db, post_id):
+    if find_post(db, post_id) is None:
+        return problem(404, "Not Found", "Post not found.")
+    return problem(403, "Forbidden", "Only the author can modify this post.")
+
+
+@app.post("/v1/posts")
+@jwt_required()
+@require_scope("posts:write")
+def create_post():
+    content, error = validate_post_content()
+    if error:
+        return error
+    post_id = f"post_{uuid4().hex}"
+    with get_db() as db:
+        db.execute("INSERT INTO posts (id, author_id, content) VALUES (?, ?, ?)",
+                   (post_id, current_user["id"], content))
+        post = find_post(db, post_id)
+    response = post_response(post)
+    response.status_code = 201
+    response.headers["Location"] = url_for("get_post", post_id=post_id)
+    return response
+
+
 @app.get("/v1/posts/<string:post_id>")
 @jwt_required()
 @require_scope("posts:read")
 def get_post(post_id):
-    post = get_db().execute("""
-        SELECT id, author_id, content, created_at, likes_count
-        FROM posts WHERE id = ?
-    """, (post_id,)).fetchone()
+    post = find_post(get_db(), post_id)
     if post is None:
         return problem(404, "Not Found", "Post not found.")
-    return jsonify({
-        "id": post["id"],
-        "author_id": str(post["author_id"]),
-        "content": post["content"],
-        "created_at": post["created_at"],
-        "likes_count": post["likes_count"],
-    }), 200
+    return post_response(post)
+
+
+@app.patch("/v1/posts/<string:post_id>")
+@jwt_required()
+@require_scope("posts:write")
+def update_post(post_id):
+    content, error = validate_post_content()
+    if error:
+        return error
+    with get_db() as db:
+        updated = db.execute("UPDATE posts SET content = ? WHERE id = ? AND author_id = ?",
+                             (content, post_id, current_user["id"]))
+        if updated.rowcount == 0:
+            return post_write_denied(db, post_id)
+        post = find_post(db, post_id)
+    return post_response(post)
+
+
+@app.delete("/v1/posts/<string:post_id>")
+@jwt_required()
+@require_scope("posts:write")
+def delete_post(post_id):
+    with get_db() as db:
+        deleted = db.execute("DELETE FROM posts WHERE id = ? AND author_id = ?",
+                             (post_id, current_user["id"]))
+        if deleted.rowcount == 0:
+            return post_write_denied(db, post_id)
+    return "", 204
 
 @app.errorhandler(500)
 def internal_error(_error):
@@ -280,4 +384,4 @@ def internal_error(_error):
 
 if __name__ == "__main__":
     init_db()
-    app.run(host="127.0.0.1", port=5000, debug=True)
+    app.run(host="127.0.0.1", port=5000)

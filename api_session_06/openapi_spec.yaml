@@ -5,8 +5,6 @@ info:
   version: 1.0.0
 
 servers:
-  - url: [suspicious link removed]
-    description: Production Server
   - url: http://localhost:5000/v1
     description: Local Development Server
 
@@ -40,6 +38,8 @@ paths:
           $ref: '#/components/responses/400BadRequest'
         '401':
           $ref: '#/components/responses/401Unauthorized'
+        '413':
+          $ref: '#/components/responses/413ContentTooLarge'
         '422':
           $ref: '#/components/responses/422ValidationError'
         '429':
@@ -79,7 +79,52 @@ paths:
         '500':
           $ref: '#/components/responses/500InternalError'
 
+  /posts:
+    post:
+      summary: Create a post
+      description: The authenticated user becomes the author.
+      operationId: createPost
+      tags: [Posts]
+      x-required-scopes: ['posts:write']
+      security:
+        - bearerAuth: []
+      requestBody:
+        $ref: '#/components/requestBodies/PostContent'
+      responses:
+        '201':
+          description: Post created
+          headers:
+            Location:
+              schema:
+                type: string
+              description: Relative URL of the new post
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Post'
+        '400':
+          $ref: '#/components/responses/400BadRequest'
+        '401':
+          $ref: '#/components/responses/401Unauthorized'
+        '403':
+          $ref: '#/components/responses/403Forbidden'
+        '413':
+          $ref: '#/components/responses/413ContentTooLarge'
+        '422':
+          $ref: '#/components/responses/422ValidationError'
+        '429':
+          $ref: '#/components/responses/429TooManyRequests'
+        '500':
+          $ref: '#/components/responses/500InternalError'
+
   /posts/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: string
+          example: post_99a8b7c6
     get:
       summary: Get Post by ID
       description: >-
@@ -94,14 +139,6 @@ paths:
         - Posts
       security:
         - bearerAuth: [] # Scope is documented by x-required-scopes above.
-      parameters:
-        - name: id
-          in: path
-          required: true
-          description: UUID hoặc ID của bài viết
-          schema:
-            type: string
-            example: "post_99a8b7c6"
       responses:
         '200':
           description: Returns detailed information of the post
@@ -117,10 +154,74 @@ paths:
           $ref: '#/components/responses/403Forbidden'
         '404':
           $ref: '#/components/responses/404NotFound'
+        '429':
+          $ref: '#/components/responses/429TooManyRequests'
+        '500':
+          $ref: '#/components/responses/500InternalError'
+    patch:
+      summary: Update the content of a post
+      description: Requires the posts:write scope and ownership of the post.
+      operationId: updatePost
+      tags: [Posts]
+      x-required-scopes: ['posts:write']
+      security:
+        - bearerAuth: []
+      requestBody:
+        $ref: '#/components/requestBodies/PostContent'
+      responses:
+        '200':
+          description: Post updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Post'
+        '400':
+          $ref: '#/components/responses/400BadRequest'
+        '401':
+          $ref: '#/components/responses/401Unauthorized'
+        '403':
+          $ref: '#/components/responses/403Forbidden'
+        '404':
+          $ref: '#/components/responses/404NotFound'
+        '413':
+          $ref: '#/components/responses/413ContentTooLarge'
+        '422':
+          $ref: '#/components/responses/422ValidationError'
+        '429':
+          $ref: '#/components/responses/429TooManyRequests'
+        '500':
+          $ref: '#/components/responses/500InternalError'
+    delete:
+      summary: Delete a post
+      description: Requires the posts:write scope and ownership of the post.
+      operationId: deletePost
+      tags: [Posts]
+      x-required-scopes: ['posts:write']
+      security:
+        - bearerAuth: []
+      responses:
+        '204':
+          description: Post deleted
+        '401':
+          $ref: '#/components/responses/401Unauthorized'
+        '403':
+          $ref: '#/components/responses/403Forbidden'
+        '404':
+          $ref: '#/components/responses/404NotFound'
+        '429':
+          $ref: '#/components/responses/429TooManyRequests'
         '500':
           $ref: '#/components/responses/500InternalError'
 
 components:
+  requestBodies:
+    PostContent:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PostContent'
+
   securitySchemes:
     bearerAuth:
       type: http
@@ -138,11 +239,26 @@ components:
         email:
           type: string
           format: email
+          maxLength: 254
           example: "user@example.com"
         password:
           type: string
           format: password
+          minLength: 1
+          maxLength: 1024
           example: "P@ssw0rd123!"
+
+    PostContent:
+      type: object
+      required: [content]
+      additionalProperties: false
+      properties:
+        content:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          pattern: '\S'
+          example: "Hôm nay thời tiết thật đẹp!"
 
     AuthTokenResponse:
       type: object
@@ -182,14 +298,14 @@ components:
           example: "post_99a8b7c6"
         author_id:
           type: string
-          example: "user_12345"
+          example: "1"
         content:
           type: string
           example: "Hôm nay thời tiết thật đẹp!"
         created_at:
           type: string
-          format: date-time
-          example: "2026-10-24T06:00:00Z"
+          description: SQLite UTC timestamp in YYYY-MM-DD HH:MM:SS format
+          example: "2026-10-24 06:00:00"
         likes_count:
           type: integer
           example: 42
@@ -205,7 +321,7 @@ components:
         type:
           type: string
           format: uri
-          example: "[suspicious link removed]"
+          example: "about:blank"
         title:
           type: string
           example: "Xác thực không thành công"
@@ -244,8 +360,14 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/ProblemDetails'
+    413ContentTooLarge:
+      description: Thân request vượt quá 16 KiB
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetails'
     422ValidationError:
-      description: Dữ liệu đầu vào vi phạm quy tắc validation (email sai format)
+      description: Dữ liệu đầu vào vi phạm quy tắc validation
       content:
         application/problem+json:
           schema:
