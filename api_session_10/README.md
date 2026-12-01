@@ -18,3 +18,20 @@ sửa bài viết
 ![alt text](image-6.png)
 xóa bài viết
 ![alt text](image-7.png)
+
+# Bài 3 · Giám sát RED với Prometheus và Grafana
+
+## Bước 1 · Instrument và scrape
+kiểm tra metrics trên port 8001/metrics
+![alt text](image-8.png)
+\\
+Kiểm tra Prometheus tại `http://localhost:9090/targets`
+![alt text](image-9.png)
+\\
+Dashboard Grafana
+![alt text](image-10.png)
+đặt username và pass là admin
+![alt text](image-11.png)
+\\
+Kiểm tra alert rules
+![alt text](image-12.png)
