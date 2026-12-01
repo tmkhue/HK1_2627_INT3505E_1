@@ -1,38 +1,140 @@
-name: ci-cd
-on: {push: {branches: [main]}}
-permissions: {contents: read, packages: write}
+name: API Session 10 CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - api_session_10/**
+      - .github/workflows/ci.yml
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy the tested image to the Ubuntu VM
+        type: boolean
+        default: false
+
+concurrency:
+  group: api-session-10-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-    - uses: actions/checkout@v4
-    - uses: actions/setup-python@v5
-      with: {python-version: '3.12'}
-    - run: pip install -r requirements.txt
-    - run: pytest -q
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install API dependencies
+        run: python -m pip install -r api_session_10/requirements.txt
+      - name: Test the Flask routes
+        working-directory: api_session_10
+        run: |
+          python - <<'PY'
+          from app import app
+
+          with app.test_client() as client:
+              for path, expected in [
+                  ("/", {"service": "api_session_10"}),
+                  ("/readyz", {"status": "ready"}),
+              ]:
+                  response = client.get(path)
+                  if response.status_code != 200 or response.get_json() != expected:
+                      raise SystemExit(f"{path}: HTTP {response.status_code}, {response.get_data(as_text=True)}")
+                  print(f"{path}: HTTP 200")
+          PY
+
   publish:
     needs: test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_ref: ${{ steps.push.outputs.image_ref }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/login-action@v3
+      - name: Checkout
+        uses: actions/checkout@v6
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - run: |
-          IMG = ghcr.io/${{ github.repository }}:${{ github.sha }}
-          docker build -t "$IMG" .
-          docker push "$IMG"
+          persist-credentials: false
+
+      - name: Build image tagged with commit SHA
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-api-session-10"
+          tag="$image:$GITHUB_SHA"
+          docker build \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$tag" api_session_10
+          printf 'IMAGE_NAME=%s\nIMAGE_TAG=%s\n' "$image" "$tag" >> "$GITHUB_ENV"
+
+      - name: Smoke test Gunicorn and Flask routes
+        run: |
+          docker run --detach --name api-session-10-ci --publish 127.0.0.1:8000:8000 "$IMAGE_TAG"
+          trap 'docker logs api-session-10-ci; docker rm -f api-session-10-ci' EXIT
+          for attempt in {1..20}; do
+            if curl -fsS --max-time 2 http://127.0.0.1:8000/readyz | jq -e '.status == "ready"'; then
+              curl -fsS --max-time 2 http://127.0.0.1:8000/ | jq -e '.service == "api_session_10"'
+              exit
+            fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Push the tested image to GHCR
+        id: push
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          push_log=$(docker push "$IMAGE_TAG")
+          printf '%s\n' "$push_log"
+          digest=$(awk '$2 == "digest:" && $4 == "size:" {print $3}' <<< "$push_log")
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf 'image_ref=%s@%s\n' "$IMAGE_NAME" "$digest" >> "$GITHUB_OUTPUT"
+
   deploy:
     needs: publish
-    runs-on: ubuntu-latest
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.deploy) ||
+      (github.event_name == 'push' && vars.VM_HOST != '' && vars.VM_USER != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     environment:
       name: production
     steps:
-      - uses: appleboy/ssh-action@v1
+      - uses: actions/checkout@v6
         with:
-          host: ${{ secrets.PROD_HOST }}
-          username: ${{ secrets.PROD_USER }}
-          key: ${{ secrets.SSH_KEY }}
-          script: /opt/api/deploy.sh ${{ github.sha }}
+          persist-credentials: false
+      - name: Deploy digest on Ubuntu over SSH
+        env:
+          IMAGE_REF: ${{ needs.publish.outputs.image_ref }}
+          VM_HOST: ${{ vars.VM_HOST }}
+          VM_USER: ${{ vars.VM_USER }}
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+        run: |
+          : "${VM_HOST:?Set the VM_HOST repository variable}"
+          : "${VM_USER:?Set the VM_USER repository variable}"
+          : "${VM_SSH_KEY:?Set the VM_SSH_KEY Actions secret}"
+          : "${VM_KNOWN_HOSTS:?Set the VM_KNOWN_HOSTS Actions secret}"
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s\n' "$VM_SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$VM_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          ssh -i "$ssh_dir/key" -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 \
+            -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$ssh_dir/known_hosts" \
+            -l "$VM_USER" -- "$VM_HOST" "bash -s -- '$IMAGE_REF'" < api_session_10/deploy.sh
